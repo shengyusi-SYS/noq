@@ -4,7 +4,7 @@ use bytes::Bytes;
 use thiserror::Error;
 use tracing::{debug, trace};
 
-use super::Connection;
+use super::{Connection, Event, StreamAffinity};
 use crate::{
     FrameStats, TransportError,
     connection::PacketBuilder,
@@ -17,6 +17,26 @@ pub struct Datagrams<'a> {
 }
 
 impl Datagrams<'_> {
+    /// Set the connection-wide path affinity of outgoing DATAGRAM frames.
+    ///
+    /// A change discards datagrams queued under the previous policy and returns their
+    /// count. This does not affect packets already handed to the network.
+    pub fn set_affinity(&mut self, affinity: StreamAffinity) -> usize {
+        let state = &mut self.conn.datagrams;
+        if state.affinity == affinity {
+            return 0;
+        }
+        state.affinity = affinity;
+        let discarded = state.outgoing.len();
+        state.outgoing.queue.clear();
+        state.outgoing.payload_bytes = 0;
+        if state.send_blocked {
+            state.send_blocked = false;
+            self.conn.events.push_back(Event::DatagramsUnblocked);
+        }
+        discarded
+    }
+
     /// Queue an unreliable, unordered datagram for immediate transmission
     ///
     /// If `drop` is true, previously queued datagrams which are still unsent may be discarded to
@@ -173,6 +193,7 @@ impl Datagrams<'_> {
 
 #[derive(Default)]
 pub(super) struct DatagramState {
+    pub(super) affinity: StreamAffinity,
     pub(super) incoming: DatagramBuffer,
     pub(super) outgoing: DatagramBuffer,
     pub(super) send_blocked: bool,

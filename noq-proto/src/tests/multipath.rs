@@ -2736,3 +2736,65 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn datagram_affinity_is_strict_and_discards_stale_data() -> TestResult {
+    use bytes::Bytes;
+
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let primary = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+
+    for (side, peer) in [(Client, Server), (Server, Client)] {
+        let mut tx = pair.datagrams(side);
+        tx.set_affinity(StreamAffinity::Sticky(backup));
+        tx.send_many(
+            &[Bytes::from_static(b"one"), Bytes::from_static(b"two")],
+            true,
+        )?;
+        assert_eq!(tx.set_affinity(StreamAffinity::Sticky(backup)), 0);
+        pair.drive();
+
+        assert_eq!(pair.datagrams(peer).recv().unwrap(), b"one"[..]);
+        assert_eq!(pair.datagrams(peer).recv().unwrap(), b"two"[..]);
+        assert_eq!(pair.path_stats(side, backup).unwrap().frame_tx.datagram, 2);
+        assert_eq!(pair.path_stats(side, primary).unwrap().frame_tx.datagram, 0);
+    }
+
+    // Loss of the sticky path must never move queued data onto the primary path.
+    pair.datagrams(Client)
+        .send(Bytes::from_static(b"stale"), true)?;
+    pair.close_path(Client, backup, 0u8.into())?;
+    pair.drive();
+    assert_eq!(pair.datagrams(Server).recv(), None);
+    assert_eq!(
+        pair.datagrams(Client).set_affinity(StreamAffinity::Block),
+        1
+    );
+
+    pair.datagrams(Client)
+        .send(Bytes::from_static(b"blocked"), true)?;
+    pair.drive();
+    assert_eq!(pair.datagrams(Server).recv(), None);
+    assert_eq!(
+        pair.datagrams(Client)
+            .set_affinity(StreamAffinity::Sticky(primary)),
+        1
+    );
+    pair.datagrams(Client)
+        .send(Bytes::from_static(b"new"), true)?;
+    pair.drive();
+    assert_eq!(pair.datagrams(Server).recv().unwrap(), b"new"[..]);
+    assert_eq!(
+        pair.path_stats(Client, primary).unwrap().frame_tx.datagram,
+        1
+    );
+    Ok(())
+}

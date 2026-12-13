@@ -680,6 +680,17 @@ impl Connection {
         }
     }
 
+    /// Restrict outgoing DATAGRAM frames to a particular path, block them, or
+    /// restore default scheduling. Changing the policy discards queued datagrams
+    /// (including those queued while blocked) and returns the number discarded.
+    pub fn set_datagram_affinity(&self, affinity: proto::StreamAffinity) -> usize {
+        self.0
+            .lock_and_wake("set_datagram_affinity")
+            .inner
+            .datagrams()
+            .set_affinity(affinity)
+    }
+
     /// Transmit `data` as an unreliable, unordered application datagram
     ///
     /// Application datagrams are a low-level primitive. They may be lost or delivered out of order,
