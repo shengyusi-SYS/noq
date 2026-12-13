@@ -2648,6 +2648,26 @@ fn datagram_batch_send_recv_many() {
     assert!(more[0].is_empty());
 }
 
+#[test]
+fn datagram_send_buffer_space_preserves_queued_batch() {
+    let _guard = subscribe();
+    let mut client = client_config();
+    let mut transport = TransportConfig::default();
+    transport.datagram_send_buffer_size(256);
+    client.transport_config(transport.into());
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect_with(client);
+    let mut tx = pair.client_datagrams(client_ch);
+    let first = Bytes::from_static(b"first");
+    tx.send_many(&[first.clone(), Bytes::from_static(b"second")], true)
+        .unwrap();
+    let remaining = tx.send_buffer_space();
+    assert!(remaining > 0);
+    tx.send(vec![0; remaining].into(), true).unwrap();
+    pair.drive();
+    assert_eq!(pair.server_datagrams(server_ch).recv(), Some(first));
+}
+
 /// `send_many` rejects the whole batch if any datagram is too large, queueing
 /// nothing, so a size error is never a partial send.
 #[test]
