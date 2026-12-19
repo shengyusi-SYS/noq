@@ -1,7 +1,6 @@
-use alloc::collections::BinaryHeap;
-use core::ops::{Deref, DerefMut};
-use std::io;
+use alloc::{collections::BinaryHeap, sync::Arc, vec::Vec};
 use core::cmp::Ordering;
+use std::io;
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -10,10 +9,7 @@ use tracing::trace;
 use super::spaces::Retransmits;
 use crate::{
     Dir, IntMap, PathId, StreamId, StreamIdKey, VarInt,
-    connection::{
-        paths::PathIdKey,
-        streams::state::{StreamRecv, get_or_insert_recv, get_or_insert_send},
-    },
+    connection::streams::state::{StreamRecv, get_or_insert_recv, get_or_insert_send},
     frame, hash_map,
 };
 
@@ -316,7 +312,7 @@ impl<'a> SendStream<'a> {
                 self.id,
                 stream.priority,
                 stream.incremental,
-                stream.affinity,
+                stream.affinity.clone(),
             );
         }
         Ok(written)
@@ -353,7 +349,7 @@ impl<'a> SendStream<'a> {
                 self.id,
                 stream.priority,
                 stream.incremental,
-                stream.affinity,
+                stream.affinity.clone(),
             );
         }
 
@@ -442,17 +438,15 @@ impl<'a> SendStream<'a> {
                     self.id,
                     stream.priority,
                     stream.incremental,
-                    new_affinity,
+                    new_affinity.clone(),
                 );
             }
+        } else if new_affinity == StreamAffinity::Block {
+            self.state.pending.remove(self.id);
         } else {
-            match new_affinity {
-                StreamAffinity::Any => self.state.pending.move_pending(self.id, None),
-                StreamAffinity::Sticky(path) => {
-                    self.state.pending.move_pending(self.id, Some(path))
-                }
-                StreamAffinity::Block => self.state.pending.remove(self.id),
-            }
+            self.state
+                .pending
+                .move_pending(self.id, new_affinity.clone());
         }
         stream.affinity = new_affinity;
         Ok(())
@@ -524,23 +518,38 @@ impl<'a> SendStream<'a> {
 }
 
 /// Restricts which paths may carry a stream's STREAM frames.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum StreamAffinity {
     /// Uses the connection's available/backup scheduling policy.
     #[default]
     Any,
     /// Uses only this path, overriding available/backup preference but not transport limits.
     Sticky(PathId),
+    /// Use only these paths, overriding available/backup preference.
+    ///
+    /// All listed paths share a single queue entry for each stream, including
+    /// retransmissions. An empty list blocks transmission.
+    Paths(Arc<[PathId]>),
     /// Prevents transmission of STREAM frames for this stream.
     Block,
 }
 
-/// Pending streams partitioned by affinity, with shared priority and fairness ordering.
+impl StreamAffinity {
+    pub(super) fn allows(&self, path: PathId, allow_any: bool) -> bool {
+        match self {
+            Self::Any => allow_any,
+            Self::Sticky(id) => *id == path,
+            Self::Paths(paths) => paths.contains(&path),
+            Self::Block => false,
+        }
+    }
+}
+
+/// Overlapping sets compete by stream priority and recency. A stream stays
+/// in one heap even if several paths can currently send it.
 struct PendingStreamsQueue {
-    any: BinaryHeap<PendingStream>,
-    sticky: IntMap<PathIdKey, BinaryHeap<PendingStream>>,
-    /// Used as a sort of "reverse index" to find in which queue a stream is currently pending.
-    affinities: IntMap<StreamIdKey, Option<PathId>>,
+    queues: Vec<(StreamAffinity, BinaryHeap<PendingStream>)>,
+    queued: IntMap<StreamIdKey, ()>,
     /// A monotonically decreasing counter, used to implement round-robin scheduling for streams of
     /// the same priority. Underflowing is not a practical concern, as it is initialized to
     /// u64::MAX and only decremented by 1 in `push_pending`
@@ -550,9 +559,8 @@ struct PendingStreamsQueue {
 impl PendingStreamsQueue {
     fn new() -> Self {
         Self {
-            any: BinaryHeap::new(),
-            sticky: IntMap::default(),
-            affinities: IntMap::default(),
+            queues: Vec::new(),
+            queued: IntMap::default(),
             recency: u64::MAX,
         }
     }
@@ -567,18 +575,8 @@ impl PendingStreamsQueue {
         incremental: bool,
         affinity: StreamAffinity,
     ) {
-        let sticky = match affinity {
-            StreamAffinity::Any => None,
-            StreamAffinity::Sticky(path) => Some(path),
-            StreamAffinity::Block => return,
-        };
-        // Empty writes and late ACKs can leave an entry queued without pending work.
-        // Re-enqueueing that stream keeps its existing turn rather than duplicating it.
-        match self.affinities.entry(StreamIdKey(id)) {
-            hash_map::Entry::Occupied(_) => return,
-            hash_map::Entry::Vacant(entry) => {
-                entry.insert(sticky);
-            }
+        if affinity == StreamAffinity::Block || self.queued.insert(StreamIdKey(id), ()).is_some() {
+            return;
         }
         // As the recency counter is monotonically decreasing, we know that using its value to sort
         // this stream will queue it after all other queued streams of the same priority.
@@ -595,118 +593,74 @@ impl PendingStreamsQueue {
             recency: if incremental { self.recency } else { u64::MAX },
             id,
         };
-        self.queue_mut(sticky).push(pending);
+        self.enqueue(affinity, pending);
     }
 
-    /// Removes the highest-ranked entry eligible for this path.
-    ///
-    /// Includes the [`StreamAffinity::Any`] queue only when `include_affinity_any` is true.
-    fn pop(&mut self, path: PathId, include_affinity_any: bool) -> Option<PendingStream> {
-        let any = include_affinity_any.then(|| self.any.peek()).flatten();
-        let sticky = self.sticky.get(&PathIdKey(path)).and_then(|q| q.peek());
-        let pending = if any > sticky {
-            self.queue_mut(None).pop()
+    fn enqueue(&mut self, affinity: StreamAffinity, pending: PendingStream) {
+        if let Some((key, queue)) = self
+            .queues
+            .iter_mut()
+            .find(|(a, q)| *a == affinity || q.is_empty())
+        {
+            if queue.is_empty() {
+                *key = affinity;
+            }
+            queue.push(pending);
         } else {
-            sticky?; // skip looking at the sticky map, if none exists.
-            self.queue_mut(Some(path)).pop()
-        }?;
-        self.affinities.remove(&StreamIdKey(pending.id));
-        Some(pending)
-    }
-
-    /// Moves a queued stream to the destination queue, preserving priority and recency.
-    ///
-    /// Does nothing if the stream is not queued.
-    fn move_pending(&mut self, id: StreamId, new_affinity: Option<PathId>) {
-        let Some(affinity) = self.affinities.get_mut(&StreamIdKey(id)) else {
-            return;
-        };
-        let old_affinity = core::mem::replace(affinity, new_affinity);
-        let mut moved = None;
-        self.queue_mut(old_affinity).retain(|pending| {
-            if pending.id == id {
-                moved = Some(pending.clone());
-                false
-            } else {
-                true
-            }
-        });
-        self.queue_mut(new_affinity).extend(moved);
-    }
-
-    fn queue_mut(&mut self, sticky: Option<PathId>) -> PendingQueueMut<'_> {
-        match sticky {
-            None => PendingQueueMut::Any(&mut self.any),
-            Some(path) => {
-                let entry = match self.sticky.entry(PathIdKey(path)) {
-                    hash_map::Entry::Occupied(entry) => entry,
-                    hash_map::Entry::Vacant(entry) => entry.insert_entry(BinaryHeap::new()),
-                };
-                PendingQueueMut::Sticky(Some(entry))
-            }
+            self.queues.push((affinity, BinaryHeap::from([pending])));
         }
     }
 
-    fn remove(&mut self, id: StreamId) {
-        let Some(sticky) = self.affinities.remove(&StreamIdKey(id)) else {
-            return;
-        };
-        // Abandoned-path queues might never be selected again.
-        self.queue_mut(sticky).retain(|pending| pending.id != id);
+    fn pop(&mut self, path: PathId, include_affinity_any: bool) -> Option<PendingStream> {
+        let (index, _) = self
+            .queues
+            .iter()
+            .enumerate()
+            .filter(|(_, (a, _))| a.allows(path, include_affinity_any))
+            .max_by_key(|(_, (_, queue))| queue.peek())?;
+        let pending = self.queues[index].1.pop()?;
+        self.queued.remove(&StreamIdKey(pending.id));
+        // Retain the heap across packet boundaries for the common single-stream case.
+        if self.queues.len() > 1 && self.queues[index].1.is_empty() {
+            self.queues.swap_remove(index);
+        }
+        Some(pending)
+    }
+
+    fn move_pending(&mut self, id: StreamId, affinity: StreamAffinity) {
+        if let Some(pending) = self.remove(id) {
+            self.queued.insert(StreamIdKey(id), ());
+            self.enqueue(affinity, pending);
+        }
+    }
+
+    fn remove(&mut self, id: StreamId) -> Option<PendingStream> {
+        self.queued.remove(&StreamIdKey(id))?;
+        let mut moved = None;
+        self.queues.retain_mut(|(_, queue)| {
+            if moved.is_none() {
+                queue.retain(|pending| {
+                    if pending.id == id {
+                        moved = Some(pending.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            !queue.is_empty()
+        });
+        moved
     }
 
     fn clear(&mut self) {
-        self.any.clear();
-        self.sticky.clear();
-        self.affinities.clear();
+        self.queues.clear();
+        self.queued.clear();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.any.len() + self.sticky.values().map(|q| q.len()).sum::<usize>()
-    }
-}
-
-/// Helper enum for a mutable reference to a specific queue in the [`PendingStreamsQueue`].
-///
-/// This helper ensures proper cleanup of empty sticky queues in its drop implementation.
-enum PendingQueueMut<'a> {
-    Any(&'a mut BinaryHeap<PendingStream>),
-    // The entry is present until Drop takes ownership to remove an empty bucket.
-    Sticky(Option<hash_map::OccupiedEntry<'a, PathIdKey, BinaryHeap<PendingStream>>>),
-}
-
-impl Deref for PendingQueueMut<'_> {
-    type Target = BinaryHeap<PendingStream>;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Any(queue) => queue,
-            Self::Sticky(entry) => entry.as_ref().expect("entry is present until drop").get(),
-        }
-    }
-}
-
-impl DerefMut for PendingQueueMut<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Any(queue) => queue,
-            Self::Sticky(entry) => entry
-                .as_mut()
-                .expect("entry is present until drop")
-                .get_mut(),
-        }
-    }
-}
-
-impl Drop for PendingQueueMut<'_> {
-    fn drop(&mut self) {
-        if let Self::Sticky(entry) = self {
-            let entry = entry.take().expect("entry is present until drop");
-            if entry.get().is_empty() {
-                entry.remove();
-            }
-        }
+        self.queued.len()
     }
 }
 

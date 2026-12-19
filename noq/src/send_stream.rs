@@ -270,12 +270,10 @@ impl SendStream {
 
     /// Sets a new affinity for this stream's application data.
     ///
-    /// Stream affinity allows setting the exact network path over which the STREAM frames
-    /// for a particular stream are sent. Setting the affinity to a path that can not carry
-    /// any data will mean the stream's data can not be transmitted. This is equivalent to
-    /// setting the affinity to [`StreamAffinity::Block`]. It is up to the application to
-    /// monitor for path changes and update a stream's affinity if a
-    /// [`StreamAffinity::Sticky`] path closes.
+    /// Use [`StreamAffinity::Sticky`] for one path or [`StreamAffinity::Paths`] to let
+    /// any member of a set carry this stream's STREAM frames. If none of those paths
+    /// can transmit, the effect is the same as [`StreamAffinity::Block`]. The application
+    /// is responsible for updating the affinity when paths change.
     ///
     /// Note that blocking stream frames from this API is not ideal: it uses up data from
     /// the connection-wide [send window] before further writes to the stream are

@@ -6581,11 +6581,10 @@ impl Connection {
 
         // DATAGRAM
         let mut sent_datagrams = false;
-        let allowed = match self.datagrams.affinity {
-            StreamAffinity::Any => scheduling_info.status_allows_data,
-            StreamAffinity::Sticky(id) => id == path_id,
-            StreamAffinity::Block => false,
-        };
+        let allowed = self
+            .datagrams
+            .affinity
+            .allows(path_id, scheduling_info.status_allows_data);
         while !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
             && allowed
@@ -7058,7 +7057,7 @@ impl Connection {
                 .is_some_and(|pns| pns.pending_path_responses.has_pending_on_path(network_path));
         let datagrams = self.datagrams.outgoing.can_send_1rtt(max_size);
         let space_specific = self.streams.can_send_sticky_stream_data(path_id)
-            || (datagrams && self.datagrams.affinity == StreamAffinity::Sticky(path_id));
+            || (datagrams && self.datagrams.affinity.allows(path_id, false));
 
         // Stream control frames are checked in PacketSpace::can_send, only check data here.
         let other = self.streams.can_send_any_stream_data()

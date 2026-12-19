@@ -1602,13 +1602,13 @@ fn stream_affinity_moves_buffered_data() -> TestResult {
         StreamAffinity::Sticky(second),
         StreamAffinity::Block,
     ];
-    for old in affinities {
-        for new in affinities {
+    for old in &affinities {
+        for new in affinities.iter().cloned() {
             let stream = pair.streams(Client).open(Dir::Uni).unwrap();
-            pair.send_stream(Client, stream).set_affinity(old)?;
+            pair.send_stream(Client, stream).set_affinity(old.clone())?;
             pair.send_stream(Client, stream).write(b"move me")?;
             pair.send_stream(Client, stream).finish()?;
-            pair.send_stream(Client, stream).set_affinity(new)?;
+            pair.send_stream(Client, stream).set_affinity(new.clone())?;
 
             let first_before = pair.path_stats(Client, first).unwrap().frame_tx.stream;
             let second_before = pair.path_stats(Client, second).unwrap().frame_tx.stream;

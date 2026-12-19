@@ -680,7 +680,7 @@ impl Connection {
         }
     }
 
-    /// Restrict outgoing DATAGRAM frames to a particular path, block them, or
+    /// Restrict outgoing DATAGRAM frames to one or more paths, block them, or
     /// restore default scheduling. Changing the policy discards queued datagrams
     /// (including those queued while blocked) and returns the number discarded.
     pub fn set_datagram_affinity(&self, affinity: proto::StreamAffinity) -> usize {

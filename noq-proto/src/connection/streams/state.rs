@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     Dir, FxHashMap, MAX_STREAM_COUNT, PathId, Side, StreamId, TransportError, VarInt,
-    connection::{PacketBuilder, paths::PathIdKey, stats::FrameStats},
+    connection::{PacketBuilder, stats::FrameStats},
     frame::{self, FrameStruct},
     hash_map,
     transport_parameters::TransportParameters,
@@ -398,32 +398,25 @@ impl StreamsState {
         }
     }
 
-    /// Whether sticky-to-this-path stream data is pending, excluding control frames.
+    /// Whether pending stream data explicitly includes this path.
     pub(crate) fn can_send_sticky_stream_data(&self, path: PathId) -> bool {
-        self.pending
-            .sticky
-            .get(&PathIdKey(path))
-            .is_some_and(|heap| {
-                heap.iter().any(|pending| {
-                    // Empty writes and late ACKs can leave entries without pending
-                    // work; loss recovery can requeue reset streams.
+        self.has_pending_data(|affinity| affinity.allows(path, false))
+    }
+
+    pub(crate) fn can_send_any_stream_data(&self) -> bool {
+        self.has_pending_data(|affinity| *affinity == super::StreamAffinity::Any)
+    }
+
+    fn has_pending_data(&self, accepts: impl Fn(&super::StreamAffinity) -> bool) -> bool {
+        self.pending.queues.iter().any(|(affinity, queue)| {
+            accepts(affinity)
+                && queue.iter().any(|pending| {
+                    // Empty writes, resets and late ACKs can leave stale entries.
                     self.send
                         .get(&pending.id)
                         .and_then(|s| s.as_ref())
                         .is_some_and(|stream| !stream.is_reset() && stream.is_pending())
                 })
-            })
-    }
-
-    /// Whether non-path-sticky stream data is pending, excluding control frames.
-    pub(crate) fn can_send_any_stream_data(&self) -> bool {
-        self.pending.any.iter().any(|pending| {
-            // Empty writes and late ACKs can leave entries without pending work; loss
-            // recovery can requeue reset streams.
-            self.send
-                .get(&pending.id)
-                .and_then(|s| s.as_ref())
-                .is_some_and(|stream| !stream.is_reset() && stream.is_pending())
         })
     }
 
@@ -588,8 +581,12 @@ impl StreamsState {
                 // priority value. Fairness with other streams in the incremental case is achieved
                 // with round-robin scheduling, so that the other streams will have a chance to
                 // write data before we touch this stream again.
-                self.pending
-                    .push_pending(id, stream.priority, stream.incremental, stream.affinity);
+                self.pending.push_pending(
+                    id,
+                    stream.priority,
+                    stream.incremental,
+                    stream.affinity.clone(),
+                );
             }
 
             let range = offsets.clone();
@@ -655,7 +652,7 @@ impl StreamsState {
                 frame.id,
                 stream.priority,
                 stream.incremental,
-                stream.affinity,
+                stream.affinity.clone(),
             );
         }
         stream.fin_pending |= frame.fin;
@@ -679,7 +676,7 @@ impl StreamsState {
                         id,
                         stream.priority,
                         stream.incremental,
-                        stream.affinity,
+                        stream.affinity.clone(),
                     );
                 }
                 stream.pending.retransmit_all_for_0rtt();
@@ -1548,12 +1545,31 @@ mod tests {
         }
 
         // Moving a queued stream keeps its turn relative to streams in the destination bucket.
-        queue.move_pending(ids[0], Some(path));
+        queue.move_pending(ids[0], Sticky(path));
         for id in &ids[..3] {
             assert_eq!(queue.pop(path, true).unwrap().id, *id);
         }
         assert_eq!(queue.len(), 0);
-        assert!(queue.sticky.is_empty());
+        assert!(queue.queues.iter().all(|(_, q)| q.is_empty()));
+    }
+
+    #[test]
+    fn affinity_sets_share_one_turn_and_restrict_pending_data() {
+        use crate::StreamAffinity::{Paths, Sticky};
+
+        let mut queue = PendingStreamsQueue::new();
+        let [a, b, c] = [0, 1, 2].map(PathId);
+        let [bulk, control] = [0, 1].map(|i| StreamId::new(Side::Client, Dir::Uni, i));
+        queue.push_pending(bulk, 0, true, Paths([a, b].into()));
+        queue.push_pending(control, 1, true, Sticky(b));
+        assert!(queue.pop(c, true).is_none());
+        assert_eq!(queue.pop(b, false).unwrap().id, control);
+        assert_eq!(queue.pop(a, false).unwrap().id, bulk);
+        assert!(queue.pop(b, false).is_none());
+        queue.push_pending(bulk, 0, true, Paths([a, b].into()));
+        queue.move_pending(bulk, Paths([b, c].into()));
+        assert!(queue.pop(a, true).is_none());
+        assert_eq!(queue.pop(c, false).unwrap().id, bulk);
     }
 
     #[test]
