@@ -2790,3 +2790,65 @@ fn datagram_affinity_is_strict_and_discards_stale_data() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn keep_alive_with_cross_path_acks() -> TestResult {
+    let client: SocketAddr = "[::1:2]:8888".parse()?;
+    let server: SocketAddr = "[::2:2]:8888".parse()?;
+    let mut routes = ManyToManyRouting::simple_symmetric(
+        [Pair::CLIENT_ADDR, client],
+        [Pair::SERVER_ADDR, server],
+    );
+    routes.set_latency(Duration::from_millis(18));
+    let mut pair = ConnPair::builder()
+        .enable_multipath()
+        .with_routes(routes)
+        .connect();
+    let extra = pair.open_path(
+        Client,
+        FourTuple {
+            remote: server,
+            local_ip: Some(client.ip()),
+        },
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    for side in [Client, Server] {
+        for id in [PathId::ZERO, extra] {
+            pair.set_path_keep_alive_interval(side, id, Some(Duration::from_secs(1)))?;
+            pair.set_path_max_idle_timeout(side, id, Some(Duration::from_secs(4)))?;
+            pair.ping_path(side, id)?;
+        }
+    }
+    pair.drive();
+
+    // Only the extra path carries data. ACKs go back over the first path.
+    let stream = pair.streams(Server).open(Dir::Uni).unwrap();
+    pair.send_stream(Server, stream)
+        .set_affinity(StreamAffinity::Sticky(extra))?;
+    let until = pair.time + Duration::from_secs(10);
+    while pair.time < until {
+        pair.send_stream(Server, stream).write(&[1; 1024])?;
+        pair.drive();
+        pair.time += Duration::from_millis(100);
+    }
+    for side in [Client, Server] {
+        assert!(pair.conn(side).paths().contains(&extra));
+        assert!(pair.conn(side).paths().contains(&PathId::ZERO));
+    }
+
+    // Drop only the downstream leg. Cross-path ACKs must not keep it alive.
+    pair.routes = ManyToManyRouting::from_routes(
+        [(Pair::CLIENT_ADDR, 0), (client, 0)],
+        [(Pair::SERVER_ADDR, 0), (server, 1)],
+    )
+    .into();
+    pair.send_stream(Server, stream).write(&[2; 1024])?;
+    pair.drive_until_timer(Client, Timer::PerPath(extra, PathTimer::PathIdle));
+    pair.drive();
+    for side in [Client, Server] {
+        assert_eq!(pair.conn(side).paths(), vec![PathId::ZERO]);
+        assert!(!pair.is_closed(side));
+    }
+    Ok(())
+}

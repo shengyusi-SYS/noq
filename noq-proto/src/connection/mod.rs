@@ -3829,7 +3829,7 @@ impl Connection {
             .is_probably_same_path(remote);
 
         self.total_authed_packets += 1;
-        self.reset_keep_alive(path_id, now);
+        self.reset_keep_alive(None, now);
         self.reset_idle_timeout(now, space_id, path_id);
         self.path_data_mut(path_id).permit_idle_reset = true;
 
@@ -3918,8 +3918,9 @@ impl Connection {
         self.rearm_path_max_idle_timer(now, space, path_id);
     }
 
-    /// Resets both the [`ConnTimer::KeepAlive`] and [`PathTimer::PathKeepAlive`] timers
-    fn reset_keep_alive(&mut self, path_id: PathId, now: Instant) {
+    /// Any activity keeps the connection alive, but only sending on this path
+    /// tells the peer that the path is alive. PATH_ACK can return on another path.
+    fn reset_keep_alive(&mut self, sent_on: Option<PathId>, now: Instant) {
         if !self.state.is_established() {
             return;
         }
@@ -3932,7 +3933,9 @@ impl Connection {
             );
         }
 
-        if let Some(interval) = self.path_data(path_id).keep_alive {
+        if let Some(path_id) = sent_on
+            && let Some(interval) = self.path_data(path_id).keep_alive
+        {
             self.timers.set(
                 Timer::PerPath(path_id, PathTimer::PathKeepAlive),
                 now + interval,
