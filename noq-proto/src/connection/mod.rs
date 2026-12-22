@@ -2620,17 +2620,7 @@ impl Connection {
                             // The path was abandoned and 3*PTO has expired since.  Clean up all
                             // remaining state and install stateless reset token.
                             self.timers.stop_per_path(path_id, self.qlog.with_time(now));
-                            if let Some(local_cid_state) = self.local_cid_state.remove(&path_id) {
-                                debug_assert!(!self.state.is_drained()); // requirement for endpoint_events. All timers should be cleared in drained connections.
-                                let (min_seq, max_seq) = local_cid_state.active_seq();
-                                for seq in min_seq..=max_seq {
-                                    self.endpoint_events.push_back(
-                                        EndpointEventInner::RetireConnectionId(
-                                            now, path_id, seq, false,
-                                        ),
-                                    );
-                                }
-                            }
+                            self.retire_path_cids(now, path_id);
                             self.discard_path(path_id, now);
                         }
                     }
@@ -2879,6 +2869,19 @@ impl Connection {
         self.set_max_path_id(now, new_max_path_id);
 
         Ok(())
+    }
+
+    fn retire_path_cids(&mut self, now: Instant, path_id: PathId) {
+        if let Some(local_cid_state) = self.local_cid_state.remove(&path_id) {
+            debug_assert!(!self.state.is_drained()); // requirement for endpoint_events. All timers should be cleared in drained connections.
+            let (min_seq, max_seq) = local_cid_state.active_seq();
+            for seq in min_seq..=max_seq {
+                self.endpoint_events
+                    .push_back(EndpointEventInner::RetireConnectionId(
+                        now, path_id, seq, false,
+                    ));
+            }
+        }
     }
 
     /// If needed, issues a new MAX_PATH_ID frame and new CIDs for any newly allowed paths
@@ -5421,6 +5424,22 @@ impl Connection {
                             );
                         }
                     };
+
+                    // A client's first probe may never arrive. Acknowledge its
+                    // abandonment even though we have no path state to drain.
+                    // Only issued, previously unused IDs can return credit.
+                    if self.side().is_server()
+                        && !self.paths.contains_key(&path_id)
+                        && !self.abandoned_paths.contains(&path_id)
+                        && path_id <= self.max_path_id_with_cids
+                    {
+                        self.abandoned_paths.insert(path_id);
+                        self.retire_path_cids(now, path_id);
+                        let pending = &mut self.spaces[SpaceId::Data].pending;
+                        pending.new_cids.retain(|cid| cid.path_id != path_id);
+                        pending.path_abandon.insert(path_id, error_code);
+                        self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
+                    }
 
                     // Start draining the path if it still exists and hasn't started draining yet.
                     if let Some(path) = self.paths.get_mut(&path_id)

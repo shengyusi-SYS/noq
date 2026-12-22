@@ -2852,3 +2852,18 @@ fn keep_alive_with_cross_path_acks() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn abandoned_unseen_paths_return_credit() -> TestResult {
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let addr = FourTuple::from_remote(pair.routes.public_server_addr());
+    for _ in 0..MAX_PATHS + 1 {
+        let id = pair.open_path(Client, addr, PathStatus::Backup)?;
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.close_path(Client, id, 0u32.into())?;
+        pair.drive();
+        assert_eq!(pair.paths(Server), vec![PathId::ZERO]);
+    }
+    Ok(())
+}
